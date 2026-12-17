@@ -89,9 +89,13 @@ jobs:
         with:
           cluster_name: kind
 
-      - name: Build and load wisecow:ci image into kind
+      - name: Build, smoke-test, and load wisecow:ci image into kind
         run: |
           docker build -t wisecow:ci .
+          docker run -d --name wisecow-smoke -p 4499:4499 wisecow:ci
+          sleep 2
+          curl -vf --max-time 10 http://127.0.0.1:4499 | grep -q "<pre>"
+          docker rm -f wisecow-smoke
           kind load docker-image wisecow:ci --name kind
 
       - name: Label kind nodes and install ingress-nginx controller
@@ -147,17 +151,28 @@ jobs:
           done
 
           RESPONSE=""
-          for i in $(seq 1 15); do
-            if RESPONSE=$(curl -sf --cacert /tmp/wisecow.crt --resolve wisecow.local:8443:127.0.0.1 https://wisecow.local:8443) && echo "$RESPONSE" | grep -q "<pre>"; then
+          for i in $(seq 1 10); do
+            if RESPONSE=$(curl -sf --max-time 10 --cacert /tmp/wisecow.crt --resolve wisecow.local:8443:127.0.0.1 https://wisecow.local:8443) && echo "$RESPONSE" | grep -q "<pre>"; then
               break
             fi
             sleep 2
           done
 
-          echo "$RESPONSE"
-          echo "$RESPONSE" | grep -q "<pre>"
+          if ! echo "$RESPONSE" | grep -q "<pre>"; then
+            echo "=== Ingress HTTPS curl verbose ==="
+            curl -v --max-time 10 --cacert /tmp/wisecow.crt --resolve wisecow.local:8443:127.0.0.1 https://wisecow.local:8443 || true
+            echo "=== Port-forward log ==="
+            cat /tmp/port-forward.log || true
+            echo "=== Kubernetes resources ==="
+            kubectl -n wisecow get pods,svc,ingress,networkpolicy -o wide || true
+            kubectl -n wisecow logs deploy/wisecow --tail=30 || true
+            kubectl -n ingress-nginx logs deploy/ingress-nginx-controller --tail=40 || true
+            exit 1
+          fi
 
-          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -H "Host: wisecow.local" http://127.0.0.1:8080)
+          echo "$RESPONSE"
+
+          HTTP_CODE=$(curl -s --max-time 10 -o /dev/null -w "%{http_code}" -H "Host: wisecow.local" http://127.0.0.1:8080)
           echo "HTTP redirect status: $HTTP_CODE"
           test "$HTTP_CODE" = "308"
 
