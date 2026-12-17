@@ -84,19 +84,30 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Build and smoke-test wisecow:ci image
+        run: |
+          docker build -t wisecow:ci .
+          docker run -d --name wisecow-smoke -p 4499:4499 wisecow:ci
+          sleep 2
+          if ! curl -vf --max-time 10 http://127.0.0.1:4499 | grep -q "<pre>"; then
+            echo "=== Container logs ==="
+            docker logs wisecow-smoke || true
+            echo "=== Container processes & /tmp ==="
+            docker exec wisecow-smoke ps aux || true
+            docker exec wisecow-smoke ls -la /app /tmp || true
+            docker exec wisecow-smoke bash -c 'nc -h 2>&1 || true'
+            docker rm -f wisecow-smoke || true
+            exit 1
+          fi
+          docker rm -f wisecow-smoke
+
       - name: Create kind Kubernetes cluster
         uses: helm/kind-action@v1
         with:
           cluster_name: kind
 
-      - name: Build, smoke-test, and load wisecow:ci image into kind
-        run: |
-          docker build -t wisecow:ci .
-          docker run -d --name wisecow-smoke -p 4499:4499 wisecow:ci
-          sleep 2
-          curl -vf --max-time 10 http://127.0.0.1:4499 | grep -q "<pre>"
-          docker rm -f wisecow-smoke
-          kind load docker-image wisecow:ci --name kind
+      - name: Load wisecow:ci image into kind
+        run: kind load docker-image wisecow:ci --name kind
 
       - name: Label kind nodes and install ingress-nginx controller
         run: |
