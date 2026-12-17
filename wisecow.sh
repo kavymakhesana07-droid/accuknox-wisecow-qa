@@ -14,13 +14,14 @@ get_api() {
 handleRequest() {
     # 1) Process the request
 	get_api
-	mod=`fortune`
+	mod=$(fortune 2>/dev/null || echo "Wisdom served!")
 
 cat <<EOF > $RSPFILE
-HTTP/1.1 200
+HTTP/1.1 200 OK
+Content-Type: text/html; charset=utf-8
+Connection: close
 
-
-<pre>`cowsay $mod`</pre>
+<pre>$(cowsay "$mod")</pre>
 EOF
 }
 

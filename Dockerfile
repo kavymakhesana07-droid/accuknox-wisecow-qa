@@ -1,6 +1,6 @@
 FROM ubuntu:24.04
 
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends fortune-mod cowsay netcat-openbsd && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends fortune-mod fortunes cowsay netcat-openbsd && rm -rf /var/lib/apt/lists/*
 
 ENV PATH="/usr/games:${PATH}"
 

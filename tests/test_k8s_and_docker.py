@@ -55,7 +55,7 @@ def test_dockerfile_requirements() -> None:
     assert dockerfile.exists(), "Missing Dockerfile"
     content = dockerfile.read_text(encoding="utf-8")
     assert "FROM ubuntu:24.04" in content
-    for pkg in ("fortune-mod", "cowsay", "netcat-openbsd"):
+    for pkg in ("fortune-mod", "fortunes", "cowsay", "netcat-openbsd"):
         assert pkg in content, f"Missing package {pkg} in Dockerfile"
     assert "/usr/games" in content
     assert "10001" in content
