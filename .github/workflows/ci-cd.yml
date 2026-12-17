@@ -1,0 +1,187 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Lint with ruff
+        run: ruff check scripts tests
+
+      - name: Run pytest suite
+        run: pytest -v
+
+  build-and-push:
+    needs:
+      - test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Wisecow Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/accuknox-wisecow-qa:latest
+            ghcr.io/${{ github.repository_owner }}/accuknox-wisecow-qa:${{ github.sha }}
+
+  deploy-and-verify:
+    needs:
+      - build-and-push
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Create kind Kubernetes cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: kind
+
+      - name: Build and load wisecow:ci image into kind
+        run: |
+          docker build -t wisecow:ci .
+          kind load docker-image wisecow:ci --name kind
+
+      - name: Label kind nodes and install ingress-nginx controller
+        run: |
+          kubectl label nodes --all ingress-ready=true --overwrite
+          kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.15.1/deploy/static/provider/kind/deploy.yaml
+          kubectl wait --namespace ingress-nginx --for=condition=ready pod --selector=app.kubernetes.io/component=controller --timeout=180s
+
+      - name: Deploy namespace, TLS secret, and Wisecow manifests
+        run: |
+          kubectl apply -f k8s/namespace.yaml
+
+          openssl req -x509 -nodes -days 1 -newkey rsa:2048 \
+            -keyout /tmp/wisecow.key -out /tmp/wisecow.crt \
+            -subj "/CN=wisecow.local/O=wisecow" \
+            -addext "subjectAltName=DNS:wisecow.local,IP:127.0.0.1"
+
+          kubectl -n wisecow create secret tls wisecow-tls \
+            --cert=/tmp/wisecow.crt \
+            --key=/tmp/wisecow.key \
+            --dry-run=client -o yaml | kubectl apply -f -
+          rm -f /tmp/wisecow.key
+
+          kubectl apply -f k8s/deployment.yaml
+          kubectl apply -f k8s/service.yaml
+          kubectl apply -f k8s/networkpolicy.yaml
+
+          for i in $(seq 1 10); do
+            if kubectl apply -f k8s/ingress-tls.yaml; then
+              break
+            fi
+            sleep 3
+          done
+
+          kubectl -n wisecow patch deployment wisecow --type='json' -p='[
+            {"op": "replace", "path": "/spec/template/spec/containers/0/image", "value": "wisecow:ci"},
+            {"op": "replace", "path": "/spec/template/spec/containers/0/imagePullPolicy", "value": "Never"}
+          ]'
+
+          kubectl -n wisecow rollout status deployment/wisecow --timeout=120s
+
+      - name: Verify Wisecow over HTTPS Ingress and SSL redirect
+        run: |
+          kubectl port-forward svc/ingress-nginx-controller -n ingress-nginx 8443:443 8080:80 >/tmp/port-forward.log 2>&1 &
+          PF_PID=$!
+          trap "kill $PF_PID >/dev/null 2>&1 || true" EXIT
+
+          for i in $(seq 1 20); do
+            if (echo >/dev/tcp/127.0.0.1/8443) >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          RESPONSE=""
+          for i in $(seq 1 15); do
+            if RESPONSE=$(curl -sf --cacert /tmp/wisecow.crt --resolve wisecow.local:8443:127.0.0.1 https://wisecow.local:8443) && echo "$RESPONSE" | grep -q "<pre>"; then
+              break
+            fi
+            sleep 2
+          done
+
+          echo "$RESPONSE"
+          echo "$RESPONSE" | grep -q "<pre>"
+
+          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -H "Host: wisecow.local" http://127.0.0.1:8080)
+          echo "HTTP redirect status: $HTTP_CODE"
+          test "$HTTP_CODE" = "308"
+
+          python scripts/app_health_checker.py --url https://127.0.0.1:8443 --header "Host: wisecow.local" --cacert /tmp/wisecow.crt --contains "<pre>"
+
+  deploy-external:
+    needs:
+      - build-and-push
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ENABLE_EXTERNAL_CD == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure kubeconfig
+        env:
+          KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+        run: |
+          mkdir -p ~/.kube
+          printf '%s' "$KUBECONFIG_B64" | base64 -d > ~/.kube/config
+          chmod 600 ~/.kube/config
+
+      - name: Apply Kubernetes manifests
+        run: |
+          kubectl apply -f k8s/namespace.yaml
+          kubectl apply -f k8s/
+          kubectl -n wisecow rollout status deployment/wisecow --timeout=120s
