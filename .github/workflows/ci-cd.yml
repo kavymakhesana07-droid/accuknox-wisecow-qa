@@ -150,6 +150,7 @@ jobs:
 
       - name: Verify Wisecow over HTTPS Ingress and SSL redirect
         run: |
+          echo "127.0.0.1 wisecow.local" | sudo tee -a /etc/hosts >/dev/null
           kubectl port-forward svc/ingress-nginx-controller -n ingress-nginx 8443:443 8080:80 >/tmp/port-forward.log 2>&1 &
           PF_PID=$!
           trap "kill $PF_PID >/dev/null 2>&1 || true" EXIT
@@ -163,7 +164,7 @@ jobs:
 
           RESPONSE=""
           for i in $(seq 1 10); do
-            if RESPONSE=$(curl -sf --max-time 10 --cacert /tmp/wisecow.crt --resolve wisecow.local:8443:127.0.0.1 https://wisecow.local:8443) && echo "$RESPONSE" | grep -q "<pre>"; then
+            if RESPONSE=$(curl -sf --max-time 10 --cacert /tmp/wisecow.crt https://wisecow.local:8443) && echo "$RESPONSE" | grep -q "<pre>"; then
               break
             fi
             sleep 2
@@ -171,7 +172,7 @@ jobs:
 
           if ! echo "$RESPONSE" | grep -q "<pre>"; then
             echo "=== Ingress HTTPS curl verbose ==="
-            curl -v --max-time 10 --cacert /tmp/wisecow.crt --resolve wisecow.local:8443:127.0.0.1 https://wisecow.local:8443 || true
+            curl -v --max-time 10 --cacert /tmp/wisecow.crt https://wisecow.local:8443 || true
             echo "=== Port-forward log ==="
             cat /tmp/port-forward.log || true
             echo "=== Kubernetes resources ==="
@@ -183,11 +184,11 @@ jobs:
 
           echo "$RESPONSE"
 
-          HTTP_CODE=$(curl -s --max-time 10 -o /dev/null -w "%{http_code}" -H "Host: wisecow.local" http://127.0.0.1:8080)
+          HTTP_CODE=$(curl -s --max-time 10 -o /dev/null -w "%{http_code}" http://wisecow.local:8080)
           echo "HTTP redirect status: $HTTP_CODE"
           test "$HTTP_CODE" = "308"
 
-          python scripts/app_health_checker.py --url https://127.0.0.1:8443 --header "Host: wisecow.local" --cacert /tmp/wisecow.crt --contains "<pre>"
+          python scripts/app_health_checker.py --url https://wisecow.local:8443 --cacert /tmp/wisecow.crt --contains "<pre>"
 
   deploy-external:
     needs:
